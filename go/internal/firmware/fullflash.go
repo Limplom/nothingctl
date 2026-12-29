@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Limplom/nothingctl/internal/adb"
 	"github.com/Limplom/nothingctl/internal/arb"
@@ -170,12 +172,54 @@ func verifyRelease(ctx context.Context, release map[string]any, destDir string, 
 	return nil
 }
 
-// partitionMissing reports whether a fastboot error means that the bootloader
-// does not expose the partition. Wording differs between bootloaders.
-func partitionMissing(err error) bool {
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "partition does not exist") ||
-		strings.Contains(msg, "partition doesn't exist")
+// checkFlashable asks the bootloader for every partition that is about to be
+// flashed and fails if it does not report one of them. Flashing only the rest
+// would leave the device on a mix of old and new firmware.
+func checkFlashable(ctx context.Context, fbSerial string, parts []string) error {
+	var missing []string
+	for _, part := range parts {
+		for _, slot := range []string{"_a", "_b"} {
+			ok, err := bootloaderHasPartition(ctx, fbSerial, part+slot)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				missing = append(missing, part)
+				break
+			}
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("bootloader does not report these partitions: %s\n"+
+			"  Flashing the rest would mix old and new firmware. Use the official OTA instead",
+			strings.Join(missing, ", "))
+	}
+	return nil
+}
+
+// bootloaderHasPartition reports whether the bootloader knows the size of the
+// partition. A query that hangs is an error, not a missing partition.
+func bootloaderHasPartition(ctx context.Context, fbSerial, partition string) (bool, error) {
+	qctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	variable := "partition-size:" + partition
+	out, err := adb.FastbootRunCtx(qctx, fbSerial, []string{"getvar", variable})
+	if qctx.Err() != nil {
+		return false, fmt.Errorf("bootloader did not answer the query for %s: %w", partition, qctx.Err())
+	}
+	if err != nil {
+		if strings.Contains(strings.ToLower(out), "remote:") {
+			return false, nil
+		}
+		return false, err
+	}
+	_, value, found := strings.Cut(out, variable+":")
+	if !found {
+		return false, nil
+	}
+	value, _, _ = strings.Cut(value, "\n")
+	size, err := strconv.ParseUint(strings.TrimPrefix(strings.ToLower(strings.TrimSpace(value)), "0x"), 16, 64)
+	return err == nil && size > 0, nil
 }
 
 // flashAllPartitionsCtx flashes all partitions from the extracted archives.
@@ -195,12 +239,23 @@ func flashAllPartitionsCtx(ctx context.Context, serial, destDir, bootDir string,
 		fmt.Printf("  Fastboot serial: %s (differs from ADB serial %s)\n", fbSerial, serial)
 	}
 
-	// 18. Flash firmware partitions (skip any not exposed by this bootloader).
-	fmt.Println("\n  Flashing firmware partitions...")
+	// Nothing is written unless every partition can be.
 	firmwareExtractDir := destDir
-	var skipped []string
-outerFirmware:
-	for _, part := range ScanAvailableImages(firmwareExtractDir, firmwarePartitions) {
+	firmwareParts := ScanAvailableImages(firmwareExtractDir, firmwarePartitions)
+	toCheck := append([]string{bootTarget.PartitionBase}, firmwareParts...)
+	toCheck = append(toCheck, ScanAvailableImages(bootDir, bootPartitions)...)
+	fmt.Println("\n  Checking that the bootloader can flash every partition...")
+	if err := checkFlashable(ctx, fbSerial, toCheck); err != nil {
+		fmt.Println("  Nothing was flashed. Rebooting to system...")
+		if rebootErr := adb.FastbootRebootCtx(ctx, fbSerial); rebootErr != nil {
+			fmt.Printf("  WARNING: reboot failed: %v\n", rebootErr)
+		}
+		return err
+	}
+
+	// 18. Flash firmware partitions.
+	fmt.Println("\n  Flashing firmware partitions...")
+	for _, part := range firmwareParts {
 		fmt.Printf("    %s...", part)
 		// Flash both A/B slots with ctx.Err() guard before each slot.
 		for _, slot := range []string{"_a", "_b"} {
@@ -208,19 +263,10 @@ outerFirmware:
 				return ctx.Err()
 			}
 			if err := adb.FastbootFlashCtx(ctx, fbSerial, part+slot, ImgPath(firmwareExtractDir, part)); err != nil {
-				if partitionMissing(err) {
-					fmt.Println(" skipped (not exposed by bootloader)")
-					skipped = append(skipped, part)
-					continue outerFirmware
-				}
 				return err
 			}
 		}
 		fmt.Println(" OK")
-	}
-
-	if len(skipped) > 0 {
-		fmt.Printf("  WARNING: still on the old version: %s\n", strings.Join(skipped, ", "))
 	}
 
 	// 19. Flash boot partitions (excluding the main boot target handled separately).
