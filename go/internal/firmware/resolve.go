@@ -78,42 +78,30 @@ func ResolveFirmwareCtx(ctx context.Context, serial, codename, baseDir string, f
 	if cached && !forceDownload {
 		fmt.Printf("  Cached  : %s\n", destDir)
 	} else {
-		assetName, assetURL, found := FindAsset(latest, "-image-boot.7z")
-		if !found {
-			return nil, nterrors.FirmwareError("no image-boot.7z asset in release.")
-		}
-
-		// Determine size for human-readable output.
-		var sizeMB int
-		assets, ok := latest["assets"].([]any)
-		if !ok {
-			return nil, fmt.Errorf("GitHub release JSON: 'assets' field is not an array")
-		}
-		for _, a := range assets {
-			asset, ok := a.(map[string]any)
-			if !ok {
-				continue
-			}
-			name, _ := asset["name"].(string)
-			if name == assetName {
-				size, _ := asset["size"].(float64)
-				sizeMB = int(size) / 1024 / 1024
-			}
-		}
-		fmt.Printf("\nDownloading %s (%d MB)...\n", assetName, sizeMB)
-
-		archivePath := filepath.Join(destDir, assetName)
-		if err := DownloadFileCtx(ctx, assetURL, archivePath, nil); err != nil {
+		assets := releaseAssets(latest)
+		if err := fetchArchive(ctx, assets, "-image-boot", destDir, forceDownload); err != nil {
 			return nil, err
 		}
-
-		fmt.Println("Extracting...")
-		if err := Extract7z(archivePath, destDir); err != nil {
+		hashes, err := fetchHashes(ctx, assets, destDir)
+		if err != nil {
 			return nil, err
 		}
-		// Remove the archive after extraction to save space.
-		if rmErr := os.Remove(archivePath); rmErr != nil {
-			fmt.Fprintf(os.Stderr, "WARNING: could not remove %s: %v\n", archivePath, rmErr)
+		if hashes == nil {
+			fmt.Println("  WARNING: release has no SHA-256 list — images not verified.")
+		} else {
+			var names []string
+			for _, n := range ScanAvailableImages(destDir, append([]string{"init_boot"}, bootPartitions...)) {
+				if hashes[n] != "" {
+					names = append(names, n)
+				}
+			}
+			if err := verifyImages(ctx, destDir, names, hashes); err != nil {
+				// Do not leave bad images behind as a "cached" download.
+				for _, n := range names {
+					os.Remove(ImgPath(destDir, n))
+				}
+				return nil, err
+			}
 		}
 	}
 
@@ -146,100 +134,30 @@ func ResolveFirmware(serial, codename, baseDir string, forceDownload bool) (*mod
 	return ResolveFirmwareCtx(context.Background(), serial, codename, baseDir, forceDownload)
 }
 
-// findAssetBySuffix searches a slice of GitHub asset objects (each a
-// map[string]any with "name" and "browser_download_url" keys) for the first
-// asset whose name ends with suffix. Returns the download URL, asset name, and
-// an error if not found.
-func findAssetBySuffix(assets []map[string]any, suffix string) (url, name string, err error) {
-	for _, asset := range assets {
-		assetName, _ := asset["name"].(string)
-		if strings.HasSuffix(assetName, suffix) {
-			dl, _ := asset["browser_download_url"].(string)
-			return dl, assetName, nil
-		}
-	}
-	return "", "", fmt.Errorf("no asset with suffix %q found in release", suffix)
-}
-
-// DownloadFirmwareArchiveCtx downloads and extracts the image-firmware.7z asset
-// for the given release into destDir. Skips if modem.img already exists.
+// DownloadFirmwareArchiveCtx downloads and extracts the image-firmware archive
+// of the given release into destDir. Skips if modem.img already exists.
 // The request is bound to ctx so callers can cancel or time-out the operation.
-func DownloadFirmwareArchiveCtx(ctx context.Context, assets []map[string]any, destDir string, force bool) error {
-	// Check if already extracted
+func DownloadFirmwareArchiveCtx(ctx context.Context, release map[string]any, destDir string, force bool) error {
 	if !force {
-		if _, err := os.Stat(filepath.Join(destDir, "modem.img")); err == nil {
+		if _, err := os.Stat(ImgPath(destDir, "modem")); err == nil {
 			fmt.Println("  Firmware archive already extracted.")
 			return nil
 		}
 	}
-	// Find the asset
-	url, name, err := findAssetBySuffix(assets, "-image-firmware.7z")
-	if err != nil {
-		return err
-	}
-	archivePath := filepath.Join(destDir, name)
-	if err := DownloadFileCtx(ctx, url, archivePath, nil); err != nil {
-		return err
-	}
-	fmt.Printf("Extracting %s...\n", name)
-	if err := Extract7z(archivePath, destDir); err != nil {
-		return err
-	}
-	if rmErr := os.Remove(archivePath); rmErr != nil {
-		fmt.Fprintf(os.Stderr, "WARNING: could not remove %s: %v\n", archivePath, rmErr)
-	}
-	return nil
+	return fetchArchive(ctx, releaseAssets(release), "-image-firmware", destDir, force)
 }
 
-// DownloadLogicalArchiveCtx downloads all image-logical.7z.001/.002/... parts
-// and extracts them into destDir. Skips if system.img already exists.
+// DownloadLogicalArchiveCtx downloads and extracts the split image-logical
+// archive into destDir. Skips if system.img already exists.
 // The request is bound to ctx so callers can cancel or time-out the operation.
-func DownloadLogicalArchiveCtx(ctx context.Context, assets []map[string]any, destDir string, force bool) error {
-	// Check if already extracted
+func DownloadLogicalArchiveCtx(ctx context.Context, release map[string]any, destDir string, force bool) error {
 	if !force {
-		if _, err := os.Stat(filepath.Join(destDir, "system.img")); err == nil {
+		if _, err := os.Stat(ImgPath(destDir, "system")); err == nil {
 			fmt.Println("  Logical archive already extracted.")
 			return nil
 		}
 	}
-	// Collect all parts in order
-	var parts []struct{ url, name string }
-	for i := 1; ; i++ {
-		suffix := fmt.Sprintf("-image-logical.7z.%03d", i)
-		url, name, err := findAssetBySuffix(assets, suffix)
-		if err != nil {
-			break // no more parts
-		}
-		parts = append(parts, struct{ url, name string }{url, name})
-	}
-	if len(parts) == 0 {
-		return fmt.Errorf("no logical partition archive found in release assets")
-	}
-	fmt.Printf("  Logical archive: %d parts to download (~4 GB)...\n", len(parts))
-	for _, p := range parts {
-		archivePath := filepath.Join(destDir, p.name)
-		if _, err := os.Stat(archivePath); err == nil && !force {
-			fmt.Printf("  %s already downloaded.\n", p.name)
-			continue
-		}
-		if err := DownloadFileCtx(ctx, p.url, archivePath, nil); err != nil {
-			return err
-		}
-	}
-	// Extract from the .001 part (7z handles multi-part automatically)
-	part001 := filepath.Join(destDir, parts[0].name)
-	fmt.Printf("Extracting logical partitions (this may take several minutes)...\n")
-	if err := Extract7z(part001, destDir); err != nil {
-		return err
-	}
-	// Delete downloaded parts to reclaim disk space
-	for _, p := range parts {
-		path := filepath.Join(destDir, p.name)
-		if rmErr := os.Remove(path); rmErr != nil {
-			fmt.Fprintf(os.Stderr, "WARNING: could not remove archive part %s: %v\n", path, rmErr)
-		}
-	}
-	return nil
+	return fetchArchive(ctx, releaseAssets(release), "-image-logical", destDir, force)
 }
 
 // FindMagiskPatched finds the most-recently-created magisk_patched*.img on the
