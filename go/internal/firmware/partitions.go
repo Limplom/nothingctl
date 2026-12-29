@@ -6,19 +6,25 @@ import (
 	"strings"
 )
 
-// firmwarePartitions are flashed in regular fastboot mode (image-firmware.7z).
+// firmwarePartitions are flashed in regular fastboot mode (image-firmware).
+// Apart from modem and dsp these are MediaTek names. Leaving one out mixes old
+// and new firmware, so keep this in step with nothing_archive. Per-device
+// calibration data (persist, nvram, nvdata, ...) must never be listed here.
 var firmwarePartitions = []string{
-	"modem", "lk", "preloader_raw", "tee", "dsp", "keystore", "persist",
+	"apusys", "audio_dsp", "ccu", "connsys_bt", "connsys_gnss", "connsys_wifi",
+	"dpm", "dsp", "gpueb", "gz", "keystore", "lk", "logo", "mcf_ota", "mcupm",
+	"md1img", "modem", "mvpu_algo", "pi_img", "preloader_raw", "scp", "spmfw",
+	"sspm", "tee", "vcp",
 }
 
-// bootPartitions are flashed in regular fastboot mode (image-boot.7z),
+// bootPartitions are flashed in regular fastboot mode (image-boot),
 // excluding init_boot (handled separately for Magisk patching).
 var bootPartitions = []string{
 	"boot", "dtbo", "vendor_boot",
 	"vbmeta_system", "vbmeta_vendor", "vbmeta",
 }
 
-// logicalPartitions are flashed in fastbootd mode (image-logical.7z).
+// logicalPartitions are flashed in fastbootd mode (image-logical).
 var logicalPartitions = []string{
 	"system", "vendor", "product", "odm", "system_ext",
 	"vendor_dlkm", "odm_dlkm", "system_dlkm",

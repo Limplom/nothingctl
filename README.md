@@ -44,7 +44,7 @@ chmod +x nothingctl-linux-amd64
 ## Requirements
 
 - [ADB + Fastboot](https://developer.android.com/tools/releases/platform-tools) in `PATH`
-- [7-Zip](https://www.7-zip.org/) (`7z`) in `PATH` — for firmware extraction only
+- [7-Zip](https://www.7-zip.org/) (`7z`) in `PATH` — only for older firmware releases packed as `.7z` (newer `.tar.zst` releases are unpacked natively)
 - USB debugging enabled on device
 - [Magisk](https://github.com/topjohnwu/Magisk) with **Superuser access → Apps and ADB** for root operations
 
@@ -343,7 +343,17 @@ All commands must be run from the `go/` directory. The `debloat.json` and `modul
 
 ## ARB (Anti-Rollback Protection)
 
-Checked automatically before `flash-firmware` and `ota-update`. Reads the `rollback_index` from `vbmeta.img` and compares it against the device's current ARB index. **A firmware with a lower ARB index than the device will cause a permanent boot loop** — the tool blocks this automatically.
+Checked automatically before `flash-firmware`, `ota-update` and `full-flash`. Reads the `rollback_index` from `vbmeta.img` and compares it against the device's current ARB index. **A firmware with a lower ARB index than the device will cause a permanent boot loop** — the tool blocks this automatically.
+
+---
+
+## Firmware verification
+
+Images are checked against the SHA-256 list of the nothing_archive release after download, and `ota-update` / `full-flash` check the complete set again before the device reboots to the bootloader. If an image is missing or damaged, nothing is flashed. The tool also warns if a release contains partitions it does not flash.
+
+Before writing anything, `ota-update` / `full-flash` also ask the bootloader for every partition of the release. If it does not report one of them, the tool reboots the phone and stops, because flashing only the rest would mix old and new firmware. The Phone (3a) Lite (Galaxian) bootloader reports only `lk` and the boot partitions, so use the official OTA there.
+
+**Phone keeps restarting while connected to a Linux PC?** On MediaTek phones, ModemManager may be probing the preloader's serial port. Unplug the cable, let Android start, then reconnect.
 
 ---
 
